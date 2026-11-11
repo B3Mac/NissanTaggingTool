@@ -101,7 +101,7 @@ python3 -c "import ast;ast.parse(open('ptsl_helper.py').read(),feature_version=(
 ## Status
 - 1.3–1.5 are in daily use: picture on the mark, one-track audio, trim to the 2-pop, markers, college tags under their base.
 - **1.6 (this version):** "Use open space" plus the test harness and this file.
-  - The helper side passes all 20 tests on the Mac (Python 3.9.6, including `plan` with ffmpeg), 11 Nov 2026.
+  - The helper side passes all 19 tests on the Mac (Python 3.9.6, including `plan` with ffmpeg), 11 Nov 2026.
   - The Swift built on the Mac with `./build.sh` on 11 Nov 2026 with no errors (Apple silicon and Intel). **Step 5 has not been run in 1.6 yet.**
   - `GetPlaylistElements` hasn't been seen against real Pro Tools yet. Check the log after the first run (look for `layout:` lines).
 
