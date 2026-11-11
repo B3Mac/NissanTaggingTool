@@ -959,6 +959,12 @@ final class Model: ObservableObject {
     @Published var assetsScanned = false
     @Published var assetsMissing = false
     @Published var copiedCount = 0
+    // What is already in the session (read from Pro Tools when step 5 opens and again before
+    // importing): grid slots that hold something, so new bases go in the free ones, not on top.
+    @Published var takenSlots: Set<Int> = []
+    @Published var sessionClips: [Int: [String]] = [:]  // slot -> clip names on the video track
+    @Published var layoutNote = ""
+    var tagTrackInUse = false  // the college tag track already has tags from earlier work
     private var assetFiles: [URL] = []
     private var cancelled = false
 
@@ -1231,13 +1237,52 @@ final class Model: ObservableObject {
     }
 
     // Half-hour grid for included bases, in list order.
-    func timecode(for id: UUID) -> String {
-        let startHour = UserDefaults.standard.object(forKey: "startHour") as? Int ?? 1
-        let step = UserDefaults.standard.object(forKey: "stepMinutes") as? Int ?? 30
-        let inc = items.filter { $0.include && $0.chosen != nil }
-        guard let i = inc.firstIndex(where: { $0.id == id }) else { return "" }
-        let total = startHour * 60 + i * step
+    static var startHour: Int { UserDefaults.standard.object(forKey: "startHour") as? Int ?? 1 }
+    static var stepMinutes: Int { UserDefaults.standard.object(forKey: "stepMinutes") as? Int ?? 30 }
+    var useOpenSpace: Bool { UserDefaults.standard.object(forKey: "findOpenSpace") as? Bool ?? true }
+
+    // Grid slot n: 01:00:00:00, 01:30:00:00, 02:00:00:00...
+    static func gridTC(_ slot: Int) -> String {
+        let total = startHour * 60 + slot * stepMinutes
         return String(format: "%02d:%02d:00:00", total / 60, total % 60)
+    }
+
+    // Which slot a grid time is, if it is one.
+    static func slotOf(_ tc: String) -> Int? {
+        let parts = tc.split(separator: ":").compactMap { Int($0.prefix(2)) }
+        guard parts.count == 4, parts[2] == 0, parts[3] == 0 else { return nil }
+        let minutes = parts[0] * 60 + parts[1] - startHour * 60
+        guard minutes >= 0, minutes % stepMinutes == 0 else { return nil }
+        return minutes / stepMinutes
+    }
+
+    // Where a base's picture starts. Bases already imported keep their time; the rest take the free
+    // slots in list order, skipping slots that already hold something in the session.
+    func timecode(for id: UUID) -> String {
+        let inc = items.filter { $0.include && $0.chosen != nil }
+        if let it = inc.first(where: { $0.id == id }), it.imported, !it.markTC.isEmpty { return it.markTC }
+        var used: Set<Int> = useOpenSpace ? takenSlots : []
+        for it in inc where it.imported && !it.markTC.isEmpty {
+            if let k = Model.slotOf(it.markTC) { used.insert(k) }
+        }
+        var slot = 0
+        for it in inc where !(it.imported && !it.markTC.isEmpty) {
+            while used.contains(slot) { slot += 1 }
+            if it.id == id { return Model.gridTC(slot) }
+            slot += 1
+        }
+        return ""
+    }
+
+    // "This base is already in the session at 01:30:00:00": the time of a slot whose video clip has
+    // this base's file name.
+    func alreadyIn(_ it: BaseItem) -> String {
+        guard !it.imported, let file = it.chosen else { return "" }
+        let stem = file.deletingPathExtension().lastPathComponent.lowercased()
+        for k in sessionClips.keys.sorted() {
+            if (sessionClips[k] ?? []).contains(where: { $0.lowercased().hasPrefix(stem) }) { return Model.gridTC(k) }
+        }
+        return ""
     }
 
     var selectedCount: Int { items.filter { $0.include && $0.chosen != nil }.count }
@@ -1476,37 +1521,96 @@ final class Model: ObservableObject {
         return Job(id: it.id, file: file, mark: timecode(for: it.id), tags: tags, spotSeconds: Model.seconds(it))
     }
 
-    // Opening step 5 reads the head of each base, so the list shows where every clip will go
-    // before anything is sent to Pro Tools. Bases already read for the same file and time are skipped.
-    func previewPlan() {
-        guard !busy else { return }
+    // Call on a background thread. Asks Pro Tools what is already on the timeline. Returns nil when
+    // that worked, else why not (what was known before is kept).
+    private func readLayout() -> String? {
+        let plan: [String: Any] = ["first": Model.gridTC(0), "step_minutes": Model.stepMinutes,
+                                   "audio_tracks": [Model.audioTrackName, Model.tagAudioTrackName],
+                                   "tag_track": Model.tagAudioTrackName]
+        guard let url = writePlan(plan) else { return "Could not write the plan for the scripting helper" }
+        defer { try? FileManager.default.removeItem(at: url) }
+        var layout: [String: Any]? = nil
+        var fatal: String? = nil
+        let problem = runHelper(["layout", url.path]) { obj in
+            let event = obj["event"] as? String ?? ""
+            if event == "layout" { layout = obj }
+            if event == "fatal" { fatal = obj["message"] as? String ?? "The helper stopped" }
+        }
+        if let p = problem { return p }
+        if let f = fatal { return f }
+        guard let got = layout else { return "The scripting helper stopped early (see the log)" }
+        let taken = Set(got["taken"] as? [Int] ?? [])
+        var clips: [Int: [String]] = [:]
+        for (key, value) in got["clips"] as? [String: Any] ?? [:] {
+            if let k = Int(key), let names = value as? [String] { clips[k] = names }
+        }
+        let tagUsed = got["tag_track_used"] as? Bool ?? false
+        let fromMarkers = (got["how"] as? String) == "markers"
+        var note = ""
+        if !taken.isEmpty {
+            let times = taken.sorted().prefix(8).map { String(Model.gridTC($0).prefix(5)) }
+            note = "Already in the session: " + times.joined(separator: ", ") + (taken.count > 8 ? "..." : "")
+            note += fromMarkers ? " (from its markers)." : "."
+            note += " New bases go in the open slots."
+        }
+        PT.onMain {
+            self.takenSlots = taken
+            self.sessionClips = clips
+            self.tagTrackInUse = tagUsed
+            self.layoutNote = note
+        }
+        return nil
+    }
+
+    // Bases whose 2-pop hasn't been read for their current file and time.
+    private func pendingJobs() -> [Job] {
         var jobs: [Job] = []
         for it in items where it.include && it.chosen != nil && !it.imported {
             guard let file = sessionCopy(it), FileManager.default.fileExists(atPath: file.path) else { continue }
             let job = makeJob(for: it, file: file)
             if it.planKey != job.key || !it.planOK { jobs.append(job) }
         }
-        if jobs.isEmpty { return }
+        return jobs
+    }
+
+    private func planSummary() -> String {
+        let all = items.filter { $0.include && $0.chosen != nil && !$0.imported }
+        let noPop = all.filter { $0.planOK && $0.trimTC.isEmpty }.count
+        let early = all.filter { !$0.planOK }.count
+        let tags = all.reduce(0) { $0 + $1.tags.filter { !$0.tc.isEmpty }.count }
+        var text = "Picture starts on each time shown, with the 2-pop two seconds before it."
+        if tags > 0 { text += " College tags: \(tags), each under its base at the end of the spot." }
+        if noPop > 0 { text += " \(noPop) with no 2-pop will not be trimmed." }
+        if early > 0 { text += " \(early) would start before the session start." }
+        return text
+    }
+
+    // Opening step 5 reads the head of each base, so the list shows where every clip will go
+    // before anything is sent to Pro Tools. Bases already read for the same file and time are skipped.
+    // With "Use open space" on, it first asks Pro Tools what is already in the session.
+    func previewPlan() {
+        guard !busy, sessionURL != nil else { return }
+        guard items.contains(where: { $0.include && $0.chosen != nil && !$0.imported }) else { return }
+        let openSpace = useOpenSpace
         busy = true; cancelled = false
-        status = "Finding the 2-pop in \(jobs.count) base video\(jobs.count == 1 ? "" : "s")..."
+        status = openSpace ? "Checking what's already in the session..." : "Reading the base videos..."
         DispatchQueue.global(qos: .userInitiated).async {
+            let layoutProblem = openSpace ? self.readLayout() : nil
+            var jobs: [Job] = []
+            PT.onMain { jobs = self.pendingJobs() }
+            if !jobs.isEmpty {
+                let n = jobs.count
+                DispatchQueue.main.async { self.status = "Finding the 2-pop in \(n) base video\(n == 1 ? "" : "s")..." }
+            }
             let result = self.makePlan(jobs)
             DispatchQueue.main.async {
                 for j in jobs { if let p = result.plans[j.id] { self.store(p, for: j.id, key: j.key) } }
                 self.busy = false
-                if let problem = result.problem {
-                    self.status = problem
-                } else {
-                    let all = self.items.filter { $0.include && $0.chosen != nil && !$0.imported }
-                    let noPop = all.filter { $0.planOK && $0.trimTC.isEmpty }.count
-                    let early = all.filter { !$0.planOK }.count
-                    let tags = all.reduce(0) { $0 + $1.tags.filter { !$0.tc.isEmpty }.count }
-                    var text = "Picture starts on each time shown, with the 2-pop two seconds before it."
-                    if tags > 0 { text += " College tags: \(tags), each under its base at the end of the spot." }
-                    if noPop > 0 { text += " \(noPop) with no 2-pop will not be trimmed." }
-                    if early > 0 { text += " \(early) would start before the session start." }
-                    self.status = text
+                var text = result.problem ?? self.planSummary()
+                if let lp = layoutProblem {
+                    text += " Couldn't check what's already in the session (\(lp)); that is checked again when you import."
                 }
+                self.status = text
             }
         }
     }
@@ -1565,13 +1669,38 @@ final class Model: ObservableObject {
 
         let withAudio = (mode == "each")
         let d = UserDefaults.standard.object(forKey: "keyDelay") as? Double ?? 0.3
+        let openSpace = useOpenSpace
+        let workIDs = work.map { $0.id }
         busy = true; canCancel = true; cancelled = false; progress = 0
-        if !work.isEmpty { status = "Finding the 2-pop in each base video..." }
+        if !work.isEmpty { status = openSpace ? "Checking what's already in the session..." : "Finding the 2-pop in each base video..." }
         DispatchQueue.global(qos: .userInitiated).async {
             var done = 0
             var skipped = 0
             var failure: String? = nil
             var finishIDs = owed
+
+            if !workIDs.isEmpty && openSpace {
+                // Never on top of what's already there: read the session first, so the times below
+                // skip the slots that hold something.
+                if let problem = self.readLayout() {
+                    DispatchQueue.main.async {
+                        self.status = "Nothing was imported: couldn't check what's already in the session (\(problem)). "
+                            + "To import on the grid anyway, turn off \"Use open space\" in Settings."
+                        self.busy = false
+                        self.canCancel = false
+                    }
+                    return
+                }
+                DispatchQueue.main.async { self.status = "Finding the 2-pop in each base video..." }
+            }
+            var work: [Job] = []
+            PT.onMain {
+                for id in workIDs {
+                    if let it = self.items.first(where: { $0.id == id }), let file = self.sessionCopy(it) {
+                        work.append(self.makeJob(for: it, file: file))
+                    }
+                }
+            }
 
             if !work.isEmpty {
                 // Read the files again now that Pro Tools is open, so the session's frame rate and
@@ -1952,7 +2081,7 @@ final class Model: ObservableObject {
         var layers: [[[String: String]]] = []
         var anyDone = false
         PT.onMain {
-            anyDone = self.items.contains { $0.tags.contains { $0.done } }
+            anyDone = self.items.contains { $0.tags.contains { $0.done } } || self.tagTrackInUse
             for it in self.items where ids.contains(it.id) && it.imported {
                 // a school already on the main playlist keeps that place
                 var k = it.tags.contains(where: { $0.done && $0.playlist == track }) ? 1 : 0
@@ -2252,6 +2381,7 @@ struct ImportRow: View {
     let tc: String
     let running: Bool
     let markers: Bool
+    let already: String  // when this base's video is already in the session, where
 
     // Only shown while the plan matches the time on this row.
     private var planned: Bool { item.imported || (!item.startTC.isEmpty && item.markTC == tc) }
@@ -2316,6 +2446,10 @@ struct ImportRow: View {
                 }
                 if planned && !item.planNote.isEmpty {
                     Text(item.planNote).font(.caption).foregroundColor(.orange)
+                }
+                if !already.isEmpty {
+                    Text("This base is already in the session at \(already). Untick it if you don't need it again.")
+                        .font(.caption).foregroundColor(.orange)
                 }
                 ForEach(Array(tagLines.enumerated()), id: \.offset) { _, line in
                     Text(line.text).font(.caption).foregroundColor(line.warn ? .orange : .accentColor)
@@ -2592,12 +2726,16 @@ struct ContentView: View {
                 Spacer()
                 Text(audioSummary).font(.callout).foregroundColor(.secondary)
             }
+            if !m.layoutNote.isEmpty {
+                Text(m.layoutNote).font(.caption).foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
             List {
                 ForEach($m.items) { $item in
                     if item.include && item.chosen != nil {
                         ImportRow(item: $item,
                                   tc: item.imported && !item.markTC.isEmpty ? item.markTC : m.timecode(for: item.id),
-                                  running: m.busy, markers: addMarkers)
+                                  running: m.busy, markers: addMarkers, already: m.alreadyIn(item))
                     }
                 }
             }
@@ -2622,6 +2760,7 @@ struct SettingsView: View {
     @AppStorage("audioMode") private var audioMode = "one"
     @AppStorage("keyDelay") private var keyDelay = 0.3
     @AppStorage("trimToPop") private var trimToPop = true
+    @AppStorage("findOpenSpace") private var findOpenSpace = true
     @AppStorage("addMarkers") private var addMarkers = true
 
     var body: some View {
@@ -2632,6 +2771,9 @@ struct SettingsView: View {
                 .font(.caption).foregroundColor(.secondary)
             Divider()
             Group {
+                Toggle("Use open space: skip slots that already hold something in the session", isOn: $findOpenSpace)
+                Text("Step 5 reads the session first, so going back to a session puts new bases in the free slots instead of on top of the ones already there.")
+                    .font(.caption).foregroundColor(.secondary)
                 Toggle("Trim each spot up to its 2-pop (video and audio)", isOn: $trimToPop)
                 Toggle("Add a marker where picture starts (car name and spot title)", isOn: $addMarkers)
                 Text("A base with no 2-pop goes in with its first frame on the grid time and is not trimmed. Marker names can be edited in step 5.")

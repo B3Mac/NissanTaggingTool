@@ -1,0 +1,6 @@
+# build output
+*.app/
+dist/
+__pycache__/
+*.pyc
+.DS_Store

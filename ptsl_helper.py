@@ -31,7 +31,7 @@ import subprocess
 import sys
 import time
 
-PORT = 31416
+PORT = int(os.environ.get("NTP_PTSL_PORT", "31416"))  # tests point this at the stand-in server
 COMPANY = "MixedbyBrendan"
 APP_NAME = "Nissan Tagging Prep"
 
@@ -61,6 +61,9 @@ CMD = {
     "ImportAudioToClipList": 123,
     "SpotClipsByID": 124,
     "GetClipList": 125,
+    "GetSessionSampleRate": 35,
+    "GetTrackPlaylists": 154,
+    "GetPlaylistElements": 158,
     "GetEditSelection": 131,
 }
 STATUS = {0: "Queued", 1: "Pending", 2: "InProgress", 3: "Completed", 4: "Failed",
@@ -517,6 +520,41 @@ class PTSL(object):
         except PTSLError:
             pass
         return fps, "Drop" in name, start
+
+    def sample_rate(self):
+        name = str(self.call("GetSessionSampleRate").get("sample_rate", ""))
+        digits = "".join(ch for ch in name if ch.isdigit())
+        return int(digits) if digits else 0
+
+    # ---- what is already on the timeline
+
+    def track_playlists(self, track):
+        try:
+            r = self.call("GetTrackPlaylists", {"track_name": track, "pagination_request": {"limit": 1000, "offset": 0}})
+        except PTSLError:
+            r = self.call("GetTrackPlaylists", {"track_name": track})
+        return [p.get("playlist_name", "") for p in (r.get("playlists") or []) if p.get("playlist_name")]
+
+    def playlist_elements(self, playlist):
+        body = {"playlist_name": playlist, "time_format": "TLType_TimeCode",
+                "pagination_request": {"limit": 10000, "offset": 0}}
+        try:
+            r = self.call("GetPlaylistElements", body)
+        except PTSLError:
+            del body["pagination_request"]
+            r = self.call("GetPlaylistElements", body)
+        return r.get("elements_list", []) or []
+
+    def clip_names(self):
+        """clip id -> name, for telling which bases are already in the session."""
+        try:
+            r = self.call("GetClipList", {"pagination_request": {"limit": 100000, "offset": 0}})
+        except PTSLError:
+            r = self.call("GetClipList")
+        out = {}
+        for c in r.get("clips", []) or []:
+            out[c.get("clip_id", "")] = c.get("clip_root_name") or c.get("clip_full_name") or ""
+        return out
 
     # ---- trimming
 
@@ -1350,6 +1388,120 @@ def _stop(signum, frame):
     raise SystemExit(1)
 
 
+def _location_frames(loc, fps, rate, start_frames):
+    """A timeline location from Pro Tools as frames of session timecode, or None."""
+    if isinstance(loc, dict):
+        loc = loc.get("location", "")
+    text = str(loc or "").strip()
+    if not text:
+        return None
+    if ":" in text or ";" in text:
+        try:
+            return tc_frames(text, fps)
+        except MovError:
+            return None
+    if text.isdigit() and rate:
+        return start_frames + int(text) * fps // rate  # samples from the session start
+    return None
+
+
+def cmd_layout(plan_path):
+    """What is already in the session: which half-hour slots of the grid hold something on a video
+    track, the base audio track or the college tag track (any of its playlists). Changes nothing.
+    Slot k is the window from 30 seconds before mark k to 30 seconds before mark k+1, so a base's
+    slate and the spot itself fall in its own slot."""
+    with open(plan_path, "r") as f:
+        plan = json.load(f)
+    first = plan.get("first") or "01:00:00:00"
+    step = int(plan.get("step_minutes") or 30)
+    lead = int(plan.get("lead_seconds") or 30)
+    slots = int(plan.get("slots") or 96)
+    audio_names = plan.get("audio_tracks") or ["BASE VIDEO AUDIO", "Base College Tag Audio"]
+    tag_name = plan.get("tag_track") or "Base College Tag Audio"
+
+    pt = PTSL()
+    pt.connect()
+    try:
+        pt.register()
+        if not pt.session_name():
+            raise PTSLError("No session is open in Pro Tools")
+        fps, drop, start = pt.session_timing()
+        fps = fps or 24
+        start_frames = tc_frames(start, fps) if start else 0
+        rate = 0
+        origin = tc_frames(first, fps) - lead * fps
+        width = step * 60 * fps
+
+        def slot_range(a, b):
+            if b <= a:
+                b = a + 1
+            lo, hi = (a - origin) // width, (b - 1 - origin) // width
+            return range(max(lo, 0), min(hi, slots - 1) + 1)
+
+        taken, clips, how, tag_used = set(), {}, "timeline", False
+        check = []
+        for tr in pt.tracks():
+            name = tr.get("name", "")
+            if tr.get("type") in VIDEO_TRACK_TYPES:
+                check.append((name, True))
+            elif any(name == n or name.startswith(n + ".") for n in audio_names):
+                check.append((name, False))
+        log("layout: checking %s" % ", ".join(n for n, _ in check))
+        video_ids = {}
+        try:
+            for name, is_video in check:
+                try:
+                    playlists = pt.track_playlists(name) or [name]
+                except PTSLError:
+                    playlists = [name]
+                for pl in playlists:
+                    for el in pt.playlist_elements(pl):
+                        chans = el.get("channel_clips") or []
+                        if chans and all(c.get("is_null") for c in chans):
+                            continue
+                        a = _location_frames(el.get("start_time") or el.get("element_location"), fps, rate, start_frames)
+                        b = _location_frames(el.get("end_time") or el.get("stop_time"), fps, rate, start_frames)
+                        if a is None and rate == 0:
+                            # positions came back in samples: learn the sample rate once
+                            rate = pt.sample_rate()
+                            a = _location_frames(el.get("start_time") or el.get("element_location"), fps, rate, start_frames)
+                            b = _location_frames(el.get("end_time") or el.get("stop_time"), fps, rate, start_frames)
+                        if a is None:
+                            continue
+                        if name.startswith(tag_name):
+                            tag_used = True
+                        for k in slot_range(a, b if b is not None else a + 1):
+                            taken.add(k)
+                            if is_video:
+                                for c in chans:
+                                    if c.get("clip_id"):
+                                        video_ids.setdefault(k, set()).add(c["clip_id"])
+        except PTSLError as e:
+            # No playlist reading in this Pro Tools: fall back to named markers.
+            log("layout: playlist elements unavailable (%s); using markers" % e)
+            how = "markers"
+            taken.clear()
+            for m in pt.memory_locations():
+                if not str(m.get("name", "")).strip():
+                    continue  # the session template's unnamed markers
+                a = _location_frames(m.get("start_time"), fps, rate, start_frames)
+                if a is not None:
+                    taken.update(slot_range(a, a + 1))
+        if video_ids:
+            try:
+                names = pt.clip_names()
+                for k, ids in video_ids.items():
+                    clips[str(k)] = sorted(set(names.get(i, "") for i in ids if names.get(i)))
+            except PTSLError as e:
+                log("layout: clip names unavailable: %s" % e)
+        emit("layout", taken=sorted(taken), clips=clips, how=how, tag_track_used=tag_used,
+             session_fps=fps, checked=[n for n, _ in check])
+        emit("done", failed=0)
+    finally:
+        pt.close()
+    return 0
+
+
 def cmd_tags(plan_path):
     """College tag audio onto one stereo track. Called once per playlist:
       step "first": makes the track if needed, spots `items`, then (if asked) renames the track
@@ -1496,7 +1648,9 @@ def main(argv):
             return cmd_finish(argv[2])
         if len(argv) >= 3 and argv[1] == "tags":
             return cmd_tags(argv[2])
-        emit("fatal", message="usage: ptsl_helper.py probe | plan plan.json | finish plan.json | tags plan.json")
+        if len(argv) >= 3 and argv[1] == "layout":
+            return cmd_layout(argv[2])
+        emit("fatal", message="usage: ptsl_helper.py probe | plan plan.json | finish plan.json | tags plan.json | layout plan.json")
         return 64
     except PTSLError as e:
         emit("fatal", message=str(e))
