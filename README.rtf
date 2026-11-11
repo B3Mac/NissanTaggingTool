@@ -1,0 +1,40 @@
+{\rtf1\ansi\ansicpg1252\deff0
+{\fonttbl{\f0\fswiss\fcharset0 Helvetica;}{\f1\fmodern\fcharset0 Menlo;}}
+{\colortbl;\red0\green0\blue0;\red90\green90\blue90;}
+\paperw12240\paperh15840\margl1440\margr1440\margt1200\margb1200
+\f0\fs24\cf1
+\pard\sa80\b\fs40 Nissan Tagging Prep\b0\fs24\par
+\pard\sa260\cf2 README for the test build. From Brendan McDonnell (MixedbyBrendan).\cf1\par
+\pard\sa120 Nissan Tagging Prep sets up a Pro Tools session for a batch of Nissan TV tags: it finds each script's base video, copies it into the session, creates a track per script, and imports the videos with picture on the half-hour marks, the slates trimmed off, a marker on each spot, and college tag audio where a script calls for one. It works offline and sends nothing anywhere. Files in the assets folder are only read and copied, never moved or changed.\par
+\pard\sb280\sa100\b\fs28 Before you start\b0\fs24\par
+\pard\li500\fi-360\sa90 \bullet\tab A Mac on {\b macOS 13 or later}.\par
+\pard\li500\fi-360\sa90 \bullet\tab {\b Pro Tools}, a recent version (see the note on step 5 below).\par
+\pard\li500\fi-360\sa90 \bullet\tab The {\b omcprod} volume connected. The assets folder is on it.\par
+\pard\sb280\sa100\b\fs28 Setup: do this once\b0\fs24\par
+\pard\li500\fi-360\sa90 1.\tab Move {\b Nissan Tagging Prep} into your Applications folder.\par
+\pard\li500\fi-360\sa90 2.\tab Double-click it. macOS will say it can't be opened, because this test build isn't from the App Store. Click {\b Done}.\par
+\pard\li500\fi-360\sa90 3.\tab Open {\b System Settings > Privacy & Security}, scroll down, and click {\b Open Anyway} next to Nissan Tagging Prep. Confirm with your password. (On macOS 13 or 14 you can instead right-click the app and choose Open.)\par
+\pard\li500\fi-360\sa90 4.\tab The first time you click {\b Create Tracks} or {\b Import into Pro Tools}, macOS asks for {\b Accessibility} access. The app needs it to type key commands into Pro Tools for you. Turn it on in {\b System Settings > Privacy & Security > Accessibility}, then click the button in the app again.\par
+\pard\li500\fi-360\sa90 5.\tab If macOS asks whether the app may access files on a {\b network volume}, click Allow. That is how it reads the assets folder.\par
+\pard\li500\fi-360\sa90 6.\tab Step 5 needs Apple's Command Line Tools. If you don't have them, open Terminal and run {\f1\fs22 xcode-select --install}, then follow the prompts.\par
+\pard\sb280\sa100\b\fs28 A note on step 5 and your Pro Tools version\b0\fs24\par
+\pard\sa120 The videos go in by key commands. Everything after that in step 5 goes through Pro Tools' own scripting service: the audio from every base on one stereo track called {\b BASE VIDEO AUDIO}, the trim up to the 2-pop, and the markers. The one-track audio is proven on Brendan's Pro Tools (scripting version 2026). {\b The trim and the markers are new in this build}, so check the first spot before running the rest. An older Pro Tools may not support the scripting service.\par
+\pard\sa120 If one of those parts fails, the row says which. Click the {\b gear icon} to turn the trim or the markers off, or to choose {\b A new track per video} for the audio (that audio is not trimmed).\par
+\pard\sb280\sa100\b\fs28 Using it\b0\fs24\par
+\pard\sa120 The app walks you through five steps. Click {\b Next} when a step is done.\par
+\pard\li500\fi-360\sa90 1.\tab {\b Scripts.} Drop in the folder of script .docx files.\par
+\pard\li500\fi-360\sa90 2.\tab {\b Find Assets.} It scans the TM assets folder and lists the base video each script needs. Where it isn't sure, pick the right file from the menu and tick the box. For a {\b college tag} version (for example "INSERT TENNESSEE TAG - NIHQ3943320" in the script), it also finds the tag in NCAA COLLEGE TAGS 7s 5s/Base Video, skipping old and Do_NOT_USE folders. The tag is listed under its 17-13 base; a base can have several schools.\par
+\pard\li500\fi-360\sa90 3.\tab {\b Copy to Session.} Choose your Pro Tools session folder and click Copy. The videos, and any college tags, are copied into the session's Assets folder.\par
+\pard\li500\fi-360\sa90 4.\tab {\b Create Tracks.} In Pro Tools, select the track you want the new tracks to go below, then click Create. You get one blank track per script, named with its ISCI.\par
+\pard\li500\fi-360\sa90 5.\tab {\b Import Videos.} The list shows the time each spot's picture starts (half-hour marks from 01:00:00:00) and its marker name, which you can edit. With the session's Edit window open, click Import. Each base goes in with its first frame of picture on the mark and its 2-pop two seconds before it. The slate is trimmed off up to the 2-pop on the video and the audio, and a marker with the car name and spot title is added where picture starts. A college tag's {\b audio} goes on one stereo track, {\b Base College Tag Audio}, under its 17-13 base, covering the last 7 or 5 seconds of the spot (a 7-second tag on a :30 at 01:00:00:00 starts at 01:00:23:00). Its video isn't placed. When one base has more than one school, the first school is on the track's main playlist and the others on playlists .01, .02 and so on; the app makes those playlists with Control+\\ (New Playlist).\par
+\pard\sb280\sa100\b\fs28 Tips for a first run\b0\fs24\par
+\pard\li500\fi-360\sa90 \bullet\tab Try it on a {\b test session} first, not a live job.\par
+\pard\li500\fi-360\sa90 \bullet\tab In step 5, tick {\b First one only (test)} for your first import.\par
+\pard\li500\fi-360\sa90 \bullet\tab While it is creating tracks or importing videos, {\b leave the keyboard and mouse alone}. It stops by itself if Pro Tools loses focus.\par
+\pard\li500\fi-360\sa90 \bullet\tab The Main Counter in Pro Tools needs to be showing {\b timecode}.\par
+\pard\li500\fi-360\sa90 \bullet\tab The {\b session start} has to be earlier than the first spot's slate, which begins about seven seconds before 01:00:00:00. A start of 00:59:50:00 or earlier is fine. The app skips a spot that doesn't fit and says so.\par
+\pard\li500\fi-360\sa90 \bullet\tab Leave Pro Tools alone while it makes {\b college tag playlists}: it selects the tag track and presses Control+\\. If no playlist appears, the first schools stay on the main playlist and the row lists the schools to add by hand.\par
+\pard\li500\fi-360\sa90 \bullet\tab A base with {\b no 2-pop} goes in with its first frame on the mark and is not trimmed. The row says so before you import.\par
+\pard\sb280\sa100\b\fs28 If something goes wrong\b0\fs24\par
+\pard\sa120 The app says what stopped it, on the row and in the status line at the bottom. Click {\b Show Log} in step 5 and send that file to Brendan, along with what you saw.\par
+}
