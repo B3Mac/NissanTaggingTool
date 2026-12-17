@@ -965,7 +965,9 @@ final class Model: ObservableObject {
     @Published var sessionClips: [Int: [String]] = [:]  // slot -> clip names on the video track
     @Published var layoutNote = ""
     var tagTrackInUse = false  // the college tag track already has tags from earlier work
+    @Published var assetsSource = ""  // where step 2's file list came from (shown under the folder path)
     private var assetFiles: [URL] = []
+    private var assetsFromCatalog = false  // the list came from the Vault catalog, checked for the current scripts' codes
     private var cancelled = false
 
     static let stepNames = ["Scripts", "Find Assets", "Copy to Session", "Create Tracks", "Import Videos"]
@@ -1043,7 +1045,13 @@ final class Model: ObservableObject {
                     let n = Model.trackName(for: s)
                     return n.isEmpty ? nil : TrackName(name: n)
                 }
+                // A list from the Vault catalog was checked for the old scripts' codes only: look again.
+                if self.assetsFromCatalog {
+                    self.assetsScanned = false
+                    self.assetsFromCatalog = false
+                }
                 self.rebuild()
+                if self.step == 2 && !self.assetsScanned { self.scanAssets() }
             }
         }
     }
@@ -1084,30 +1092,130 @@ final class Model: ObservableObject {
         scanAssets()
     }
 
-    // Read-only walk of the assets folder, then match every base against it.
-    func scanAssets() {
+    // The list of video files in the assets folder, then match every base against it.
+    // The list comes from the Vault Browser's shared catalog when it can (about a second, read-only):
+    // its folders that hold the scripts' codes are re-listed live, and if any base or college tag code
+    // isn't in it, the whole folder is walked as before. `live` (Scan Again) always walks the folder.
+    func scanAssets(live: Bool = false) {
         guard let u = assetsURL, !busy else { return }
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: u.path, isDirectory: &isDir), isDir.boolValue else {
             assetsMissing = true
             assetsScanned = false
+            assetsFromCatalog = false
+            assetsSource = ""
             assetFiles = []
             rebuild()
             status = "Assets folder not found. Is the omcprod volume connected?"
             return
         }
         assetsMissing = false
-        status = "Scanning assets folder (read-only)..."
+        let useCatalog = !live && (UserDefaults.standard.object(forKey: "useVaultCatalog") as? Bool ?? true)
+        status = useCatalog ? "Reading the Vault catalog (read-only)..." : "Scanning assets folder (read-only)..."
         busy = true
+        let codes = scanCodes()
         DispatchQueue.global(qos: .userInitiated).async {
-            let files = Finder.scan(root: u)
+            var files: [URL] = []
+            var source = ""
+            var fromCatalog = false
+            if useCatalog {
+                let found = self.catalogFiles(root: u, codes: codes.bases + codes.tags)
+                if let list = found.files {
+                    let missing = Model.codesMissing(bases: codes.bases, tags: codes.tags, in: list)
+                    if missing.isEmpty {
+                        files = list
+                        fromCatalog = true
+                        source = found.note
+                    } else {
+                        let few = missing.prefix(3).joined(separator: ", ") + (missing.count > 3 ? " and \(missing.count - 3) more" : "")
+                        source = "The Vault catalog doesn't have \(few), so the whole folder was scanned"
+                    }
+                } else {
+                    source = "Vault catalog not used (\(found.note)), so the whole folder was scanned"
+                }
+            }
+            if !fromCatalog {
+                if useCatalog { DispatchQueue.main.async { self.status = "Scanning assets folder (read-only)..." } }
+                let started = Date()
+                files = Finder.scan(root: u)
+                let secs = max(1, Int(Date().timeIntervalSince(started).rounded()))
+                source = (source.isEmpty ? "Scanned the whole folder" : source) + " (\(secs) s)."
+            }
+            let list = files, note = source, catalogUsed = fromCatalog
             DispatchQueue.main.async {
-                self.assetFiles = files
+                self.assetFiles = list
+                self.assetsFromCatalog = catalogUsed
+                self.assetsSource = note
                 self.assetsScanned = true
                 self.busy = false
+                // New scripts came in while the catalog was read: check their codes too.
+                let now = self.scanCodes()
+                if catalogUsed && (now.bases != codes.bases || now.tags != codes.tags) {
+                    self.assetsScanned = false
+                    self.assetsFromCatalog = false
+                    self.scanAssets()
+                    return
+                }
                 self.rebuild()
             }
         }
+    }
+
+    // The base and college tag codes the scripts ask for.
+    private func scanCodes() -> (bases: [String], tags: [String]) {
+        let bases = Set(scripts.map { $0.baseCode }.filter { !$0.isEmpty })
+        let tags = Set(scripts.filter { $0.college }.map { $0.tagCode }.filter { !$0.isEmpty })
+        return (bases.sorted(), tags.sorted())
+    }
+
+    // Codes with no file of their own in `files`, matched the way Finder does (the code anywhere in the
+    // file name; tags only in the college tag folders). Any of these means the folder walk is needed.
+    static func codesMissing(bases: [String], tags: [String], in files: [URL]) -> [String] {
+        let names = files.map { $0.lastPathComponent.lowercased() }
+        let tagNames = files.filter { Finder.isCollegeTagFile($0) }.map { $0.lastPathComponent.lowercased() }
+        let b = bases.filter { c in !names.contains { $0.contains(c.lowercased()) } }
+        let t = tags.filter { c in !tagNames.contains { $0.contains(c.lowercased()) } }
+        return b + t
+    }
+
+    // Call on a background thread. The helper reads the Vault Browser's catalog (the team app keeps it at
+    // <vault>/_VaultApp/catalog/catalog.db) read-only and writes the assets folder's video files to a
+    // temporary file. Returns nil and the reason when the catalog can't be used.
+    private func catalogFiles(root: URL, codes: [String]) -> (files: [URL]?, note: String) {
+        let out = FileManager.default.temporaryDirectory.appendingPathComponent("ntp-catalog-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: out) }
+        guard let planURL = writePlan(["root": root.path, "codes": codes, "out": out.path]) else {
+            return (nil, "could not write a temporary file")
+        }
+        defer { try? FileManager.default.removeItem(at: planURL) }
+        var answer: [String: Any]? = nil
+        var fatal = ""
+        let problem = runHelper(["catalog", planURL.path], cancellable: false) { ev in
+            let kind = ev["event"] as? String ?? ""
+            if kind == "catalog" { answer = ev }
+            if kind == "fatal" { fatal = ev["message"] as? String ?? "" }
+        }
+        if let problem = problem { return (nil, problem) }
+        guard let r = answer else { return (nil, fatal.isEmpty ? "no answer from the helper" : fatal) }
+        guard (r["ok"] as? Bool) == true else { return (nil, r["reason"] as? String ?? "unknown reason") }
+        guard let data = try? Data(contentsOf: out),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let paths = obj["files"] as? [String] else {
+            return (nil, "the helper's file list could not be read")
+        }
+        var bits: [String] = []
+        if let t = r["scanned_at"] as? Double {
+            let f = DateFormatter()
+            f.dateFormat = "MMM d, h:mm a"
+            bits.append("scanned " + f.string(from: Date(timeIntervalSince1970: t)))
+        }
+        if let by = r["by"] as? String, !by.isEmpty { bits.append("by " + by) }
+        var note = "From the Vault catalog" + (bits.isEmpty ? "" : " (" + bits.joined(separator: " ") + ")")
+        let n = r["folders"] as? Int ?? 0
+        note += n == 1 ? ", 1 folder re-checked live" : ", \(n) folders re-checked live"
+        if let secs = r["seconds"] as? Double { note += String(format: " (%.1f s)", secs) }
+        note += ". Scan Again walks the whole folder."
+        return (paths.map { URL(fileURLWithPath: $0) }, note)
     }
 
     func chooseSession() {
@@ -2622,13 +2730,17 @@ struct ContentView: View {
                     Text(m.assetsURL?.path ?? "not set").font(.caption)
                         .foregroundColor(m.assetsMissing ? .red : .secondary)
                         .lineLimit(2).truncationMode(.middle)
+                    if !m.assetsSource.isEmpty && !m.assetsMissing {
+                        Text(m.assetsSource).font(.caption).foregroundColor(.secondary).lineLimit(2)
+                    }
                 }
                 Spacer()
                 if m.assetsURL?.path != Model.defaultAssetsPath {
                     Button("Use Default") { m.useDefaultAssets() }.disabled(m.busy)
                 }
                 Button("Change…") { m.chooseAssets() }.disabled(m.busy)
-                Button("Scan Again") { m.scanAssets() }.disabled(m.busy)
+                Button("Scan Again") { m.scanAssets(live: true) }.disabled(m.busy)
+                    .help("Walks the whole assets folder, without the Vault catalog")
             }
             if m.assetsMissing {
                 Text("This folder can't be found. Connect the omcprod volume and click Scan Again, or choose another folder.")
@@ -2762,13 +2874,22 @@ struct SettingsView: View {
     @AppStorage("trimToPop") private var trimToPop = true
     @AppStorage("findOpenSpace") private var findOpenSpace = true
     @AppStorage("addMarkers") private var addMarkers = true
+    @AppStorage("useVaultCatalog") private var useVaultCatalog = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Stepper("First base at hour \(startHour)", value: $startHour, in: 0...9)
-            Stepper("Spacing between bases: \(stepMinutes) min", value: $stepMinutes, in: 5...60, step: 5)
-            Text("The first frame of picture of each base lands on this grid, in list order (grouped by car model): 01:00:00:00, 01:30:00:00, 02:00:00:00... The 2-pop sits two seconds before it.")
-                .font(.caption).foregroundColor(.secondary)
+            Group {
+                Toggle("Find bases with the Vault catalog (faster)", isOn: $useVaultCatalog)
+                Text("Step 2 reads the file list from the Vault Browser's shared catalog (read-only) instead of walking the whole assets folder, and re-checks the folders that hold the scripts' codes live. If a code isn't in it, or it's over a week old, the folder is walked as before.")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+            Divider()
+            Group {
+                Stepper("First base at hour \(startHour)", value: $startHour, in: 0...9)
+                Stepper("Spacing between bases: \(stepMinutes) min", value: $stepMinutes, in: 5...60, step: 5)
+                Text("The first frame of picture of each base lands on this grid, in list order (grouped by car model): 01:00:00:00, 01:30:00:00, 02:00:00:00... The 2-pop sits two seconds before it.")
+                    .font(.caption).foregroundColor(.secondary)
+            }
             Divider()
             Group {
                 Toggle("Use open space: skip slots that already hold something in the session", isOn: $findOpenSpace)

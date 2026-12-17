@@ -4,6 +4,7 @@
   pip3 install py-ptsl grpcio          # once
   python3 tests/run_helper_tests.py    # all tests
   python3 tests/run_helper_tests.py layout tags   # only tests whose name contains these words
+  python3 tests/run_helper_tests.py catalog       # the Vault catalog tests (no Pro Tools stand-in needed)
 
 Nothing here touches Pro Tools: the helper is pointed at the stand-in with NTP_PTSL_PORT.
 The plan tests make small movies with ffmpeg and are skipped if ffmpeg isn't installed.
@@ -318,6 +319,120 @@ def test_plan_picture_on_mark():
     check("plan: clip starts 7 s before the mark, 2-pop 2 s before", p.get("start_tc") == "00:59:53:00" and p.get("trim_tc") == "00:59:58:00", str(p))
     t = (p.get("tags") or [{}])[0]
     check("plan: a 7 s tag on a :30 starts 23 s after picture start", t.get("tag_tc") == "01:00:23:00" and t.get("tag_end_tc") == "01:00:30:00", str(t))
+
+
+# ---------------------------------------------------------------- catalog: the Vault Browser's file list (step 2)
+
+ASSETS = "02_TM ASSETS_ New"
+ROGUE = ASSETS + "/01_TV/Rogue/2026"
+TAGS = ASSETS + "/01_TV/NCAA COLLEGE TAGS 7s 5s/Base Video/University of Tennessee"
+
+
+def make_vault(name, rows, age_days=1.0, live=None):
+    """A small vault like the real one: <vault>/_VaultApp/catalog/catalog.db listing `rows` (paths relative
+    to the vault), plus real folders and files from `live` ({folder: [names]}) for the live re-listing.
+    The vault's name has a space and a '#' so the catalog's file: URI must be escaped properly."""
+    import sqlite3
+    vault = os.path.join(WORK, name, "Nissan Retail #1")
+    os.makedirs(os.path.join(vault, "_VaultApp", "catalog"))
+    db = os.path.join(vault, "_VaultApp", "catalog", "catalog.db")
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+    con.execute("CREATE TABLE files(id TEXT PRIMARY KEY, relpath TEXT NOT NULL UNIQUE, name TEXT NOT NULL, "
+                "ext TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL, root TEXT NOT NULL, "
+                "kind TEXT NOT NULL, excluded_reason TEXT)")
+    con.execute("INSERT INTO meta VALUES('scanned_at', ?)", (str(time.time() - age_days * 86400),))
+    for i, rel in enumerate(rows):
+        n = rel.rsplit("/", 1)[-1]
+        con.execute("INSERT INTO files VALUES(?,?,?,?,0,0,'tm','video',NULL)", ("id%d" % i, rel, n, os.path.splitext(n)[1]))
+    con.commit()
+    con.close()
+    with open(os.path.join(vault, "_VaultApp", "catalog", "catalog.json"), "w") as f:
+        json.dump({"scanned_at": time.time(), "by": "Test Editor"}, f)
+    for folder, names in (live or {}).items():
+        os.makedirs(os.path.join(vault, folder), exist_ok=True)
+        for n in names:
+            with open(os.path.join(vault, folder, n), "wb") as f:
+                f.write(b"\0")
+    return vault, db
+
+
+def run_catalog(name, plan):
+    d = os.path.join(WORK, name)
+    os.makedirs(d, exist_ok=True)
+    plan = dict(plan, out=os.path.join(d, "files.json"))
+    path = os.path.join(d, "plan-catalog.json")
+    with open(path, "w") as f:
+        json.dump(plan, f)
+    env = dict(os.environ, BVF_LOG=os.path.join(d, "helper.log"))
+    p = subprocess.run([sys.executable, "-I", HELPER, "catalog", path], capture_output=True, text=True, env=env, timeout=60)
+    ev = event([json.loads(line) for line in p.stdout.splitlines() if line.startswith("{")], "catalog") or {}
+    files = []
+    if ev.get("ok"):
+        with open(plan["out"]) as f:
+            files = json.load(f)["files"]
+    return ev, files
+
+
+def test_catalog_lists_and_rechecks_live():
+    rows = [ROGUE + "/NORO3792H_Nissan_RogueMY26_Comfortable_R2_TM_16x9_BroadcastMix_23-07sec.mov",
+            ROGUE + "/NORO3792H_Nissan_RogueMY26_Comfortable_R2_TM_16x9_BroadcastMix_23-07sec.wav",  # not a video
+            ROGUE + "/._NORO3792H_Nissan_RogueMY26_Comfortable_R2.mov",                            # hidden
+            ROGUE + "/NORO3793H_Nissan_RogueMY26_Removed_TM_16x9_BroadcastMix_23-07sec.mov",      # deleted since
+            ASSETS + "/01_TV/Frontier/2026/NOFR3817H_Nissan_FrontierMY26_GetThere_R1_TM_23-07sec.mov",
+            ASSETS + "/01_TV/Gone/2025/NOGN0001H_gone_23-07sec.mov",          # folder removed since the scan
+            ASSETS + "/01_TV/Edit.fcpbundle/Media/NOFR3817H_inside_a_package.mov",
+            ASSETS + "/01_TV/.hidden/NOFR3817H_hidden_folder.mov",
+            TAGS + "/NIHQ3943320_Tennessee_07.mov",
+            "01_Monthly Incentive Tagging/NORO3792H_not_in_the_assets_folder.mov",
+            ASSETS + "2/NORO3792H_next_door.mov",                               # "...New2/" sorts just after
+            ASSETS + " /NORO3792H_space.mov"]                                   # "...New /" sorts just before
+    live = {ROGUE: ["NORO3792H_Nissan_RogueMY26_Comfortable_R2_TM_16x9_BroadcastMix_23-07sec.mov",
+                    "NORO3792H_Nissan_RogueMY26_Comfortable_R3_TM_16x9_BroadcastMix_23-07sec.mov",  # new since
+                    "._NORO3792H_R3.mov", "notes.txt"],
+            TAGS: ["NIHQ3943320_Tennessee_07.mov"]}
+    vault, db = make_vault("catalog_live", rows, live=live)
+    before = sorted(os.listdir(os.path.dirname(db)))
+    mtime = os.path.getmtime(db)
+    ev, files = run_catalog("catalog_live", {"root": os.path.join(vault, ASSETS),
+                                             "codes": ["NORO3792H", "NOGN0001H", "NIHQ3943320", "NOXX9999H"]})
+    rel = sorted(os.path.relpath(f, vault) for f in files)
+    want = sorted([ROGUE + "/NORO3792H_Nissan_RogueMY26_Comfortable_R2_TM_16x9_BroadcastMix_23-07sec.mov",
+                   ROGUE + "/NORO3792H_Nissan_RogueMY26_Comfortable_R3_TM_16x9_BroadcastMix_23-07sec.mov",
+                   ASSETS + "/01_TV/Frontier/2026/NOFR3817H_Nissan_FrontierMY26_GetThere_R1_TM_23-07sec.mov",
+                   TAGS + "/NIHQ3943320_Tennessee_07.mov"])
+    check("catalog: found the catalog above the assets folder", ev.get("ok") is True, str(ev))
+    check("catalog: videos only, nothing hidden, packaged or outside the folder; live folders re-listed",
+          rel == want, "\n   got  %s\n   want %s" % (rel, want))
+    check("catalog: 2 folders re-listed, 1 gone, missing code reported, who scanned it",
+          ev.get("folders") == 2 and ev.get("gone") == 1 and ev.get("missing") == ["NOGN0001H", "NOXX9999H"]
+          and ev.get("by") == "Test Editor", str(ev))
+    check("catalog: the catalog file is untouched (no journal or lock next to it)",
+          sorted(os.listdir(os.path.dirname(db))) == before and os.path.getmtime(db) == mtime,
+          str(os.listdir(os.path.dirname(db))))
+
+
+def test_catalog_not_used():
+    rows = [ROGUE + "/NORO3792H_x_23-07sec.mov"]
+    vault, db = make_vault("catalog_old", rows, age_days=10)
+    ev, _ = run_catalog("catalog_old", {"root": os.path.join(vault, ASSETS), "codes": ["NORO3792H"]})
+    check("catalog: a 10-day-old catalog is not used", ev.get("ok") is False and "days old" in ev.get("reason", ""), str(ev))
+    bare = os.path.join(WORK, "catalog_none", ASSETS)
+    os.makedirs(bare)
+    ev, _ = run_catalog("catalog_none", {"root": bare, "codes": []})
+    check("catalog: no catalog -> not used", ev.get("ok") is False and "no Vault catalog" in ev.get("reason", ""), str(ev))
+    vault, db = make_vault("catalog_elsewhere", rows)
+    ev, _ = run_catalog("catalog_elsewhere", {"root": bare, "codes": [], "db": db})
+    check("catalog: assets folder outside the catalog's vault -> not used",
+          ev.get("ok") is False and "not inside" in ev.get("reason", ""), str(ev))
+    vault, db = make_vault("catalog_broken", [])
+    with open(db, "wb") as f:
+        f.write(b"this is not a database")
+    ev, _ = run_catalog("catalog_broken", {"root": os.path.join(vault, ASSETS), "codes": []})
+    check("catalog: unreadable catalog -> not used", ev.get("ok") is False and "can't be read" in ev.get("reason", ""), str(ev))
+    vault, db = make_vault("catalog_empty", ["01_Monthly Incentive Tagging/x.mov"])
+    ev, _ = run_catalog("catalog_empty", {"root": os.path.join(vault, ASSETS), "codes": []})
+    check("catalog: no videos in the assets folder -> not used", ev.get("ok") is False and "no videos" in ev.get("reason", ""), str(ev))
 
 
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

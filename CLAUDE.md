@@ -1,12 +1,14 @@
 # Nissan Tagging Prep: handoff
 
-This is a macOS app Brendan (MixedbyBrendan, freelance post audio) uses every week to prep Pro Tools sessions for Nissan retail TV tagging. It has to stay **offline**: nothing may leave the Mac. Version 1.6 (Nov 2026).
+This is a macOS app Brendan (MixedbyBrendan, freelance post audio) uses every week to prep Pro Tools sessions for Nissan retail TV tagging. It has to stay **offline**: nothing may leave the Mac. Version 1.7 (Dec 2026).
+
+Repo: https://github.com/B3Mac/NissanTaggingTool (private).
 
 Brendan likes short, skimmable answers. When he asks how to do something, give him the terminal command too.
 
 ## What it does (5 steps, one window)
 1. **Scripts.** Drop a folder of script `.docx` files. Each script's base video is the `REF JOB #` field in its header table (`BASE: X / INCENTIVE: Y` or `College base - X` means X). The title is a cross-check. ISCI, title, spot and length come from the same table.
-2. **Find Assets.** Scans `/Volumes/omcprod/projects/Tools/Redslash/Nissan Retail/02_TM ASSETS_ New` read-only (default; changeable). Bases live in `01_TV/<Model>/<year>/<CODE>_…_BroadcastMix_23-07sec.mov`; `23-07sec` is a :30, `12-03sec` a :15, and `17-13sec` a college-tag base. With no exact code match it shows candidates for the user to confirm. Bases are grouped by car model.
+2. **Find Assets.** Looks in `/Volumes/omcprod/projects/Tools/Redslash/Nissan Retail/02_TM ASSETS_ New` read-only (default; changeable). New in 1.7: the file list comes from the **Vault catalog** when it can (see below); otherwise it walks the folder. Bases live in `01_TV/<Model>/<year>/<CODE>_…_BroadcastMix_23-07sec.mov`; `23-07sec` is a :30, `12-03sec` a :15, and `17-13sec` a college-tag base. With no exact code match it shows candidates for the user to confirm. Bases are grouped by car model.
 3. **Copy to Session.** Copies the chosen bases and college tags into `<session>/Assets`, reusing an existing `ASSETS` folder.
 4. **Create Tracks.** Makes one blank Pro Tools track per script, named with its ISCI.
 5. **Import Videos.**
@@ -29,12 +31,12 @@ Brendan likes short, skimmable answers. When he asks how to do something, give h
 | File | What it is |
 |---|---|
 | `NissanTaggingPrep.swift` | The whole app. Sections: `// MARK: - Data` (ScriptInfo, BaseItem, CollegeTag), `Script parsing`, `Finding base videos`, `Copy into session`, `Session paths`, `Pro Tools control` (`enum PT`: Accessibility + keystrokes), `Model` (ObservableObject: the steps, scripting helper calls), `Views`. |
-| `ptsl_helper.py` | Talks to Pro Tools' scripting service (PTSL, gRPC on `127.0.0.1:31416`) with a hand-rolled HTTP/2 + gRPC client. It also reads `.mov` files itself (2-pop and picture start, no ffmpeg). It is bundled inside the app. Commands: `probe`, `plan`, `finish`, `tags`, `layout` (plus the old `audio`). It takes one JSON plan file and prints one JSON event per line (`status`, `plan`, `item`, `layout`, `done`, `fatal`). |
+| `ptsl_helper.py` | Talks to Pro Tools' scripting service (PTSL, gRPC on `127.0.0.1:31416`) with a hand-rolled HTTP/2 + gRPC client. It also reads `.mov` files itself (2-pop and picture start, no ffmpeg). It is bundled inside the app. Commands: `probe`, `plan`, `finish`, `tags`, `layout`, `catalog` (plus the old `audio`). It takes one JSON plan file and prints one JSON event per line (`status`, `plan`, `item`, `layout`, `done`, `fatal`). |
 | `build.sh` | Compiles (arm64, plus Intel if possible), builds `Nissan Tagging Prep.app`, ad-hoc signs it, closes the running copy, opens the new one, then runs `package.sh`. The version is in two `<string>1.x</string>` lines. |
 | `package.sh` | Writes `dist/Nissan Tagging Prep.zip` (the app plus `README.rtf`) for sending to a colleague. It doesn't rebuild. |
 | `README.rtf` | Instructions for colleagues. Keep it **plain ASCII RTF**. |
 | `tests/mock_pt.py` | Stand-in Pro Tools scripting server. It checks every request strictly against the real PTSL definitions from `py-ptsl` and keeps a small fake session. |
-| `tests/run_helper_tests.py` | Helper tests against the stand-in: layout, finish, tags/playlists, and plan (plan needs ffmpeg). |
+| `tests/run_helper_tests.py` | Helper tests against the stand-in: layout, finish, tags/playlists, and plan (plan needs ffmpeg). The `catalog` tests build a small fake vault and need no stand-in. |
 | `AppIcon.icns`, `nissan_logo.png` | Icon and logo. |
 
 ## Build, run, test
@@ -44,12 +46,24 @@ cd ~/Downloads/NissanTaggingPrep          # wherever this folder is
 pip3 install py-ptsl grpcio               # once, for the tests
 python3 tests/run_helper_tests.py         # all helper tests (about a minute)
 python3 tests/run_helper_tests.py layout  # just the ones whose name contains "layout"
+python3 tests/run_helper_tests.py catalog # the Vault catalog ones
 python3 -c "import ast;ast.parse(open('ptsl_helper.py').read(),feature_version=(3,9))"   # still 3.9-clean?
 ```
 - The tests start the stand-in on a random port and point the helper at it with `NTP_PTSL_PORT`, so they never touch a running Pro Tools.
 - The real log is `~/Library/Logs/NissanTaggingPrep/scripting.log`; Brendan sends it when something fails. Each helper call starts with `=== ptsl_helper <command>`, and every request and reply is logged.
 - Each rebuild changes the ad-hoc signature, so macOS may ask for Accessibility permission again (System Settings > Privacy & Security > Accessibility).
 - Before handing over a build, test step 5 on a scratch Pro Tools session (`TEST`) with "First one only (test)" ticked.
+
+## How step 2 gets its file list (`Model.scanAssets`), new in 1.7
+- The Vault Browser (a separate team app, not ours) keeps a SQLite catalog of the whole vault at `Nissan Retail/_VaultApp/catalog/catalog.db`, with `catalog.json` beside it (who scanned it and when). Its `files` table has every file's `relpath` relative to the vault (`UNIQUE`, so indexed) plus `meta.scanned_at`. We only depend on those two.
+- `ptsl_helper.py catalog plan.json` finds the nearest `_VaultApp/catalog/catalog.db` at or above the assets folder and opens it with `?mode=ro&immutable=1`: no lock, journal or write, ever.
+  - It reads the assets folder's rows with an index range (`relpath >= 'X/' AND relpath < 'X0'`) and keeps what the folder walk would list: videos, nothing hidden, nothing inside a package.
+  - Every folder holding one of the scripts' base or tag codes is re-listed live (`os.listdir`), so a new revision dropped next to the old one, or a deleted file, is seen.
+  - It writes the paths to `plan["out"]` and emits one `catalog` event (`ok`, `count`, `folders`, `gone`, `missing`, `scanned_at`, `by`, `seconds`), or `ok: false` + `reason`.
+  - Not used when the catalog is missing, unreadable, more than 7 days old, or doesn't cover the assets folder.
+- The app then checks every base code (any file name) and tag code (college tag folders only) has a file, exactly as `Finder` matches. If any is missing, or the catalog wasn't used, it walks the folder as before. The line under the folder path says which happened.
+- **Scan Again** always walks the folder. New scripts loaded after a catalog read make step 2 read it again. Setting: "Find bases with the Vault catalog" (`useVaultCatalog`, default on).
+- Known limit: a new file in a *new* folder, for a code the catalog already has elsewhere, isn't seen until the catalog is rescanned. Scan Again covers it.
 
 ## How step 5 works (`Model.startImport`)
 1. **`layout`** (if "Use open space" is on): `GetTrackList`, then `GetTrackPlaylists` + `GetPlaylistElements` for every video track and for `BASE VIDEO AUDIO` / `Base College Tag Audio*`, on all playlists.
@@ -100,7 +114,8 @@ python3 -c "import ast;ast.parse(open('ptsl_helper.py').read(),feature_version=(
 
 ## Status
 - 1.3–1.5 are in daily use: picture on the mark, one-track audio, trim to the 2-pop, markers, college tags under their base.
-- **1.6 (this version):** "Use open space" plus the test harness and this file.
+- **1.7 (this version):** step 2 reads the Vault catalog. Helper tests: 28 pass (19 + 9 catalog) on Linux, Python 3.13 with 3.9 syntax checked. The new Swift was type-checked and run on Linux against the real helper (catalog used / code missing / setting off / Scan Again / no catalog). Checked read-only against the real catalog on 17 Dec 2026. **Not yet built on the Mac.**
+- **1.6:** "Use open space" plus the test harness and this file.
   - The helper side passes all 19 tests on the Mac (Python 3.9.6, including `plan` with ffmpeg), 11 Nov 2026.
   - The Swift built on the Mac with `./build.sh` on 11 Nov 2026 with no errors (Apple silicon and Intel). **Step 5 has not been run in 1.6 yet.**
   - `GetPlaylistElements` hasn't been seen against real Pro Tools yet. Check the log after the first run (look for `layout:` lines).

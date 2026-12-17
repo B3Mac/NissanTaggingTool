@@ -17,6 +17,9 @@
 #                            macOS's own afconvert, and that WAV is imported instead)
 #                        2. trim: clear the slate before the 2-pop on the video and audio tracks
 #                        3. marker: add a named marker where picture starts
+#   catalog plan.json - step 2: the assets folder's video files from the Vault Browser's shared
+#                       catalog (read-only), with the folders that hold the scripts' codes re-listed
+#                       live. Never touches Pro Tools.
 #
 # Output: one JSON object per line on stdout (events for the app). Details go to the log file.
 
@@ -24,8 +27,10 @@ import array
 import json
 import math
 import os
+import pathlib
 import signal
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -1405,6 +1410,153 @@ def _location_frames(loc, fps, rate, start_frames):
     return None
 
 
+# ---------------------------------------------------------------- Vault catalog (step 2)
+#
+# The Vault Browser (a team app) keeps a catalog of the whole Nissan Retail vault in
+#   <vault>/_VaultApp/catalog/catalog.db   (SQLite, rebuilt by a scan and swapped in whole)
+# with every file's path relative to <vault>. Reading the paths from it takes about a second,
+# where walking the folder over the network takes much longer. It is only opened read-only
+# (immutable, so no lock or journal is ever written next to it), and nothing in it is changed.
+
+VIDEO_EXT = (".mov", ".mp4", ".m4v", ".mxf", ".avi")  # the same list as Finder.videoExt in the app
+PACKAGE_EXT = (".app", ".bundle", ".framework", ".plugin", ".fcpbundle", ".photoslibrary",
+               ".imovielibrary", ".theater", ".logicx", ".band", ".rtfd")
+CATALOG_MAX_DAYS = 7  # an older catalog is not used; the app walks the folder instead
+CATALOG_REL = os.path.join("_VaultApp", "catalog", "catalog.db")
+
+
+def _listable(rel):
+    """Would the app's own folder walk list this file? A video, nothing hidden, not inside a package."""
+    parts = rel.split("/")
+    if not parts[-1].lower().endswith(VIDEO_EXT):
+        return False
+    for i, part in enumerate(parts):
+        if part.startswith("."):
+            return False
+        if i < len(parts) - 1 and part.lower().endswith(PACKAGE_EXT):
+            return False
+    return True
+
+
+def find_catalog(root):
+    """The catalog that covers `root`: the nearest <folder>/_VaultApp/catalog/catalog.db at or above it."""
+    folder = root
+    for _ in range(8):
+        db = os.path.join(folder, CATALOG_REL)
+        if os.path.isfile(db):
+            return db, folder
+        up = os.path.dirname(folder)
+        if up == folder:
+            break
+        folder = up
+    return None, None
+
+
+def cmd_catalog(plan_path):
+    """Step 2. Every video under the assets folder, as the catalog lists them, written to plan["out"].
+    The folders that hold the scripts' codes (plan["codes"]) are listed again live, so a file added or
+    removed there since the catalog's scan is seen. Emits one `catalog` event: ok, or ok=false + reason
+    (the app then walks the folder itself, as before)."""
+    t0 = time.time()
+    with open(plan_path, "r") as f:
+        plan = json.load(f)
+    root = os.path.normpath(plan["root"])
+    out_path = plan["out"]
+    max_days = float(plan.get("max_days") or CATALOG_MAX_DAYS)
+    wanted = {}
+    for c in plan.get("codes") or []:
+        if c and c.strip():
+            wanted[c.strip().lower()] = c.strip()
+
+    def not_used(reason):
+        log("catalog: not used: " + reason)
+        emit("catalog", ok=False, reason=reason)
+        return 0
+
+    if plan.get("db"):  # tests
+        db, vault = plan["db"], plan.get("vault") or ""
+    else:
+        db, vault = find_catalog(root)
+    if not db or not os.path.isfile(db):
+        return not_used("there is no Vault catalog in or above the assets folder")
+    if not vault:
+        vault = os.path.dirname(os.path.dirname(os.path.dirname(db)))
+    vault = os.path.normpath(vault)
+    rel = os.path.relpath(root, vault)
+    if rel == os.curdir:
+        prefix = ""
+    elif rel == os.pardir or rel.startswith(os.pardir + os.sep):
+        return not_used("the assets folder is not inside the vault the catalog covers")
+    else:
+        prefix = rel.replace(os.sep, "/") + "/"
+    log("catalog: %s, assets folder %r" % (db, prefix or "(whole vault)"))
+
+    try:
+        con = sqlite3.connect(pathlib.Path(os.path.abspath(db)).as_uri() + "?mode=ro&immutable=1", uri=True)
+        try:
+            meta = dict(con.execute("SELECT key, value FROM meta").fetchall())
+            scanned = float(meta.get("scanned_at") or 0)
+            age = (time.time() - scanned) / 86400.0
+            if not scanned:
+                return not_used("the catalog doesn't say when it was made")
+            if age > max_days:
+                return not_used("the catalog is %d days old" % int(age))
+            if prefix:
+                # relpath is UNIQUE, so this range is read from its index: only this folder's rows.
+                # Everything under "<prefix>" sorts between "<prefix>" and the same text with "/" -> "0".
+                rows = con.execute("SELECT relpath FROM files WHERE relpath >= ? AND relpath < ?",
+                                   (prefix, prefix[:-1] + "0")).fetchall()
+            else:
+                rows = con.execute("SELECT relpath FROM files").fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error as e:
+        return not_used("the catalog can't be read (%s)" % e)
+    except ValueError:
+        return not_used("the catalog's scan time is unreadable")
+
+    folders = {}  # path relative to the vault -> file names in it
+    for (relpath,) in rows:
+        if not relpath.startswith(prefix) or not _listable(relpath[len(prefix):]):
+            continue
+        d, _, name = relpath.rpartition("/")
+        folders.setdefault(d, []).append(name)
+    listed = sum(len(v) for v in folders.values())
+    if listed == 0:
+        return not_used("the catalog has no videos in the assets folder")
+
+    # Re-list, live, every folder that holds one of the codes: a new revision dropped next to the
+    # old one, or a file removed since the scan, is seen. Other folders are taken as the catalog says.
+    hinted = [d for d in sorted(folders) if any(c in n.lower() for n in folders[d] for c in wanted)]
+    checked = gone = 0
+    for d in hinted:
+        try:
+            names = os.listdir(os.path.join(vault, d))
+        except OSError:
+            folders.pop(d, None)
+            gone += 1
+            continue
+        folders[d] = [n for n in names if _listable(n)]
+        checked += 1
+
+    paths = [os.path.join(vault, d, n) for d in sorted(folders) for n in sorted(folders[d])]
+    lower = [os.path.basename(p).lower() for p in paths]
+    missing = [wanted[c] for c in sorted(wanted) if not any(c in n for n in lower)]
+    with open(out_path, "w") as f:
+        json.dump({"files": paths}, f)
+    by = ""
+    try:
+        with open(os.path.join(os.path.dirname(db), "catalog.json"), "r") as f:
+            by = str(json.load(f).get("by") or "")
+    except Exception:
+        pass
+    log("catalog: %d rows, %d videos; %d folders re-listed live (%d gone); %d codes not in it; %.2f s"
+        % (len(rows), len(paths), checked, gone, len(missing), time.time() - t0))
+    emit("catalog", ok=True, count=len(paths), folders=checked, gone=gone, missing=missing,
+         scanned_at=scanned, age_days=round(age, 1), by=by, seconds=round(time.time() - t0, 2))
+    return 0
+
+
 def cmd_layout(plan_path):
     """What is already in the session: which half-hour slots of the grid hold something on a video
     track, the base audio track or the college tag track (any of its playlists). Changes nothing.
@@ -1650,7 +1802,9 @@ def main(argv):
             return cmd_tags(argv[2])
         if len(argv) >= 3 and argv[1] == "layout":
             return cmd_layout(argv[2])
-        emit("fatal", message="usage: ptsl_helper.py probe | plan plan.json | finish plan.json | tags plan.json | layout plan.json")
+        if len(argv) >= 3 and argv[1] == "catalog":
+            return cmd_catalog(argv[2])
+        emit("fatal", message="usage: ptsl_helper.py probe | plan plan.json | finish plan.json | tags plan.json | layout plan.json | catalog plan.json")
         return 64
     except PTSLError as e:
         emit("fatal", message=str(e))
