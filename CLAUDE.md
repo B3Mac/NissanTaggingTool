@@ -34,7 +34,8 @@ Brendan likes short, skimmable answers. When he asks how to do something, give h
 | `ptsl_helper.py` | Talks to Pro Tools' scripting service (PTSL, gRPC on `127.0.0.1:31416`) with a hand-rolled HTTP/2 + gRPC client. It also reads `.mov` files itself (2-pop and picture start, no ffmpeg). It is bundled inside the app. Commands: `probe`, `plan`, `finish`, `tags`, `layout`, `catalog` (plus the old `audio`). It takes one JSON plan file and prints one JSON event per line (`status`, `plan`, `item`, `layout`, `done`, `fatal`). |
 | `build.sh` | Compiles (arm64, plus Intel if possible), builds `Nissan Tagging Prep.app`, ad-hoc signs it, closes the running copy, opens the new one, then runs `package.sh`. The version is in two `<string>1.x</string>` lines. |
 | `package.sh` | Writes `dist/Nissan Tagging Prep.zip` (the app plus `README.rtf`) for sending to a colleague. It doesn't rebuild. |
-| `README.rtf` | Instructions for colleagues. Keep it **plain ASCII RTF**. |
+| `README.md` | The GitHub page: what the app does, requirements, build, settings. |
+| `docs/README.rtf` | Setup guide for colleagues, copied into the zip as `README.rtf`. Keep it **plain ASCII RTF**. |
 | `tests/mock_pt.py` | Stand-in Pro Tools scripting server. It checks every request strictly against the real PTSL definitions from `py-ptsl` and keeps a small fake session. |
 | `tests/run_helper_tests.py` | Helper tests against the stand-in: layout, finish, tags/playlists, and plan (plan needs ffmpeg). The `catalog` tests build a small fake vault and need no stand-in. |
 | `AppIcon.icns`, `nissan_logo.png` | Icon and logo. |

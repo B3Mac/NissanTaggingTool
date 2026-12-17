@@ -16,7 +16,7 @@ STAGE="$DIST/$NAME"
 rm -rf "$DIST"
 mkdir -p "$STAGE"
 cp -R "$APP" "$STAGE/"
-cp "README.rtf" "$STAGE/"
+cp "docs/README.rtf" "$STAGE/README.rtf"
 ditto -c -k --sequesterRsrc --keepParent "$STAGE" "$DIST/$NAME.zip"
 rm -rf "$STAGE"
 
