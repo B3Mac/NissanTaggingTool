@@ -1,4 +1,11 @@
-# Nissan Tagging Prep
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/nissan_logo_white.png">
+    <img src="nissan_logo.png" alt="Nissan logo" width="180">
+  </picture>
+</p>
+
+<h1 align="center">Nissan Tagging Prep</h1>
 
 A macOS app that sets up a Pro Tools session for a week of Nissan retail TV tagging. Drop in the scripts, and it finds every base video, copies them into the session, makes a track per script, and lays the bases out on a half-hour grid. Each base comes in with picture on the mark, the slate trimmed off, a marker on it, and college tag audio where a script calls for one.
 
